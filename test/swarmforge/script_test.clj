@@ -1,5 +1,6 @@
 (ns swarmforge.script-test
   (:require [babashka.fs :as fs]
+            [cheshire.core :as json]
             [clojure.java.shell :as sh]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]))
@@ -484,7 +485,8 @@
   ;; Given a pack role with no extra-args
   ;; When --test-launch-command for each backend
   ;; Then the start command bypasses permission prompts
-  (doseq [[agent needle] [["codex" "--yolo"]
+  (doseq [[agent needle] [["agy" "--dangerously-skip-permissions"]
+                          ["codex" "--yolo"]
                           ["copilot" "--yolo"]
                           ["claude" "--permission-mode bypassPermissions"]
                           ["grok" "--permission-mode bypassPermissions"]]]
@@ -498,6 +500,67 @@
           (is (str/includes? command needle) agent))
         (finally
           (fs/delete-tree root))))))
+
+(deftest agy-launch-command-passes-initial-prompt-and-extra-args
+  (let [root (tmp-dir)]
+    (try
+      (let [result (run {:dir root}
+                        (script "swarmforge.bb")
+                        "--test-launch-command"
+                        (str root)
+                        "agy"
+                        "--model gemini-3.8-flash-high")
+            command (:out result)]
+        (is (str/includes? command "agy --dangerously-skip-permissions --model gemini-3.8-flash-high -i \"$(cat "))
+        (is (str/includes? command ".swarmforge/prompts/coder.md"))
+        (is (fs/exists? (fs/path root ".swarmforge/prompts/coder.md"))))
+      (finally
+        (fs/delete-tree root)))))
+
+(deftest agy-launch-command-does-not-duplicate-skip-permissions
+  (let [root (tmp-dir)]
+    (try
+      (let [command (:out (run {:dir root}
+                               (script "swarmforge.bb")
+                               "--test-launch-command"
+                               (str root)
+                               "agy"
+                               "--dangerously-skip-permissions"))]
+        (is (= 1 (count (re-seq #"--dangerously-skip-permissions" command)))))
+      (finally
+        (fs/delete-tree root)))))
+
+(deftest agy-lieutenant-launch-waits-for-chat
+  (let [root (tmp-dir)]
+    (try
+      (write-file (fs/path root "swarmforge/swarmforge.conf") "Lieutenant agy --model gemini-3.8-flash-high\n")
+      (let [command (:out (run {:dir root}
+                               (script "swarmforge.bb")
+                               "--test-lieutenant-launch-command"
+                               (str root)))]
+        (is (str/includes? command "agy --dangerously-skip-permissions --model gemini-3.8-flash-high"))
+        (is (not (str/includes? command " -i ")))
+        (is (fs/exists? (fs/path root ".swarmforge/prompts/lieutenant.md"))))
+      (finally
+        (fs/delete-tree root)))))
+
+(deftest swarmforge-launcher-parses-agy-agent
+  (let [root (tmp-dir)]
+    (try
+      (write-file (fs/path root "swarmforge/constitution.prompt")
+                  "Read articles.\n")
+      (write-file (fs/path root "swarmforge/swarmforge.conf")
+                  (str "window coder agy master --model gemini-3.8-flash-high\n"
+                       "window cleaner agy cleaner batch\n"))
+      (write-file (fs/path root "swarmforge/roles/coder.prompt") "coder\n")
+      (write-file (fs/path root "swarmforge/roles/cleaner.prompt") "cleaner\n")
+      (let [result (run {:dir root} (script "swarmforge.bb") "--test-parse" (str root))]
+        (is (zero? (:exit result)))
+        (is (str/includes? (:out result) "coder Coder"))
+        (is (str/includes? (:out result) "--model gemini-3.8-flash-high"))
+        (is (str/includes? (slurp (str (fs/path root ".swarmforge/roles.tsv"))) "\tagy\t")))
+      (finally
+        (fs/delete-tree root)))))
 
 (deftest launch-command-puts-project-tool-bin-on-path
   ;; Given a launched role
@@ -584,6 +647,48 @@
         (is (= 1 (count (re-seq (re-pattern (java.util.regex.Pattern/quote
                                              (str "[projects." (pr-str wt) "]")))
                                 cfg)))))
+      (finally
+        (fs/delete-tree root)
+        (fs/delete-tree home)))))
+
+(deftest swarmforge-trusts-agy-worktree-once
+  (let [root (tmp-dir)
+        home (fs/create-temp-dir {:prefix "agy-home."})
+        wt (str (fs/absolutize root))]
+    (try
+      (doseq [_ [1 2]]
+        (run {:dir root :env {"AGY_HOME" (str home)
+                              "HOME" (str home)
+                              "PATH" (System/getenv "PATH")
+                              "GIT_CONFIG_NOSYSTEM" "1"}}
+             (script "swarmforge.bb")
+             "--test-ensure-agy-trust"
+             wt))
+      (let [cfg (json/parse-string (slurp (str (fs/path home "settings.json"))))
+            trusted (get cfg "trustedWorkspaces")]
+        (is (= [wt] trusted)))
+      (finally
+        (fs/delete-tree root)
+        (fs/delete-tree home)))))
+
+(deftest swarmforge-preserves-existing-agy-settings
+  (let [root (tmp-dir)
+        home (fs/create-temp-dir {:prefix "agy-home."})
+        wt (str (fs/absolutize root))]
+    (try
+      (write-file (fs/path home "settings.json")
+                  (json/generate-string {"colorScheme" "dark"
+                                         "trustedWorkspaces" ["/other"]}
+                                        {:pretty true}))
+      (run {:dir root :env {"AGY_HOME" (str home)
+                            "PATH" (System/getenv "PATH")
+                            "GIT_CONFIG_NOSYSTEM" "1"}}
+           (script "swarmforge.bb")
+           "--test-ensure-agy-trust"
+           wt)
+      (let [cfg (json/parse-string (slurp (str (fs/path home "settings.json"))))]
+        (is (= "dark" (get cfg "colorScheme")))
+        (is (= ["/other" wt] (get cfg "trustedWorkspaces"))))
       (finally
         (fs/delete-tree root)
         (fs/delete-tree home)))))
