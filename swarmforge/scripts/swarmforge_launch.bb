@@ -72,6 +72,7 @@
 
 (defn yolo-flag [agent row]
   (case agent
+    "agy" (if (extra-has? row "--dangerously-skip-permissions") "" "--dangerously-skip-permissions ")
     "codex" (if (extra-has? row "--yolo") "" "--yolo ")
     "copilot" (if (extra-has? row "--yolo") "" "--yolo ")
     "claude" (if (extra-has? row "bypassPermissions") "" "--permission-mode bypassPermissions ")
@@ -111,6 +112,9 @@
     (write-agent-instruction-file! ctx role prompt-file (last-pack-role? ctx role))
     (cond-> (str base
                 (case agent
+                  "agy" (str "agy "
+                             (yolo-flag agent row) (extra-args-prefix row)
+                             (when initial-prompt? (str "-i " prompt)))
                   "claude" (str (alt-screen-env agent row)
                                 "claude --append-system-prompt-file " (sq (str prompt-file)) " "
                                 (yolo-flag agent row) "-n " (sq (str "SwarmForge " display)) " "
@@ -141,6 +145,10 @@
   (or (not-empty (System/getenv "CODEX_HOME"))
       (str (fs/path (System/getProperty "user.home") ".codex"))))
 
+(defn agy-home []
+  (or (not-empty (System/getenv "AGY_HOME"))
+      (str (fs/path (System/getProperty "user.home") ".gemini" "antigravity-cli"))))
+
 (defn project-table-header [dir]
   (str "[projects." (pr-str (str (fs/absolutize dir))) "]"))
 
@@ -162,9 +170,32 @@
               (str (ensure-newline text)
                    "\n" header "\ntrust_level = \"trusted\"\n"))))))
 
+(defn ensure-agy-trust! [dir]
+  (when-not (str/blank? (str dir))
+    (let [home (agy-home)
+          cfg (fs/path home "settings.json")
+          abs-dir (str (fs/absolutize dir))
+          data (if (fs/exists? cfg)
+                 (try
+                   (json/parse-string (slurp (str cfg)))
+                   (catch Exception _ nil))
+                 {})]
+      (when (map? data)
+        (let [existing (let [v (get data "trustedWorkspaces")]
+                         (if (sequential? v) (vec v) []))]
+          (when-not (some #(= abs-dir %) existing)
+            (fs/create-dirs home)
+            (spit (str cfg)
+                  (str (json/generate-string
+                        (assoc data "trustedWorkspaces" (conj existing abs-dir))
+                        {:pretty true})
+                       "\n"))))))))
+
 (defn launch-role! [ctx index row]
-  (when (= "codex" (:agent row))
-    (ensure-codex-trust! (:worktree-path row)))
+  (case (:agent row)
+    "codex" (ensure-codex-trust! (:worktree-path row))
+    "agy" (ensure-agy-trust! (:worktree-path row))
+    nil)
   (let [session (:session row)
         display (:display-name row)
         command (launch-command ctx index row)]
